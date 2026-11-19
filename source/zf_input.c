@@ -39,6 +39,35 @@ static void map_touch(float px, float py, float *x, float *y) {
   if(*y>gh)*y=gh;
 }
 
+#ifdef __SWITCH2__
+/* Switch 2: a Joy-Con sliding on a surface (or a USB mouse) moves the cursor too,
+ * and once it has, its L/ZL or R/ZR taps like A. Its pointer is in the panel's
+ * 1280x720 space, as touches are. */
+static int g_mouse_open,g_mouse_seen,g_mouse_active;
+static s32 g_mouse_x,g_mouse_y;
+static TrackedTouch g_cursor_touch;
+
+static void mouse_init(void){
+  g_mouse_open=R_SUCCEEDED(hidInitializeNmouse(NULL,0,1280,720,HidNmousePointerType_Default));
+  if(g_mouse_open)
+    hidSetMergedNmouseSourceTypes(HidNmouseType_JoyLeft|HidNmouseType_JoyRight|HidNmouseType_StandardMouse);
+}
+
+/* moves the cursor to the pointer when it moved; returns whether the pointer's
+ * left button is held while the mouse is in use */
+static int mouse_update(void){
+  HidNmouseHandle handle;HidNmouseState state;size_t total=0;
+  if(!g_mouse_open||R_FAILED(hidGetMergedNmouseHandle(&handle))||
+     R_FAILED(hidGetNmouseStates(handle,&state,1,&total))||!total)return 0;
+  if(g_mouse_seen&&(state.x!=g_mouse_x||state.y!=g_mouse_y)){
+    map_touch((float)state.x,(float)state.y,&g_cursor_x,&g_cursor_y);
+    g_mouse_active=1;
+  }
+  g_mouse_seen=1;g_mouse_x=state.x;g_mouse_y=state.y;
+  return g_mouse_active&&(state.buttons&HidMouseButton_Left);
+}
+#endif
+
 void zf_input_init(void) {
   padConfigureInput(1, HidNpadStyleSet_NpadStandard);
   hidSetNpadJoyHoldType(HidNpadJoyHoldType_Vertical);
@@ -48,6 +77,9 @@ void zf_input_init(void) {
   g_cursor_x=android_native_width()*0.5f;
   g_cursor_y=android_native_height()*0.5f;
   memset(g_touches,0,sizeof g_touches);g_have_touch_sample=0;
+#ifdef __SWITCH2__
+  mouse_init();
+#endif
 }
 
 static int any_touch_active(void){
@@ -210,10 +242,27 @@ int zf_input_update(zf_touch_fn touch, zf_button_fn back, void *env, void *rende
   if(g_cursor_y>gh)g_cursor_y=gh;
   if(sx*sx+sy*sy>0.25f)g_cursor_visible=1;
   int a=(padGetButtons(&g_pad)&HidNpadButton_A)!=0;
+#ifdef __SWITCH2__
+  if(sx*sx+sy*sy>0.25f)g_mouse_active=0;
+  else if(mouse_update())a=1;
+  if(g_mouse_active)g_cursor_visible=1;
+#endif
   if(a)g_cursor_visible=1;
+#ifdef __SWITCH2__
+  /* the cursor's touch takes the touch screen's slop and steps: a mouse click that
+   * wobbles stays a tap, and a quick mouse drag cannot skip a rope */
+  if(touch&&a&&!g_a_down){
+    g_cursor_touch=(TrackedTouch){.active=1,.x=g_cursor_x,.y=g_cursor_y,.raw_x=g_cursor_x,.raw_y=g_cursor_y,
+                                  .start_x=g_cursor_x,.start_y=g_cursor_y};
+    touch(env,renderer,g_cursor_x,g_cursor_y,0,ACTION_DOWN);
+  }
+  else if(touch&&a&&g_a_down)emit_touch_move(touch,env,renderer,0,&g_cursor_touch,g_cursor_x,g_cursor_y);
+  else if(touch&&!a&&g_a_down)touch(env,renderer,g_cursor_touch.x,g_cursor_touch.y,0,ACTION_UP);
+#else
   if(touch&&a&&!g_a_down)touch(env,renderer,g_cursor_x,g_cursor_y,0,ACTION_DOWN);
   else if(touch&&a&&g_a_down)touch(env,renderer,g_cursor_x,g_cursor_y,0,ACTION_MOVE);
   else if(touch&&!a&&g_a_down)touch(env,renderer,g_cursor_x,g_cursor_y,0,ACTION_UP);
+#endif
   g_a_down=a;
   return 1;
 }

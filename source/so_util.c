@@ -15,6 +15,9 @@
 #include <string.h>
 #include <malloc.h>
 #include <elf.h>
+#ifdef __SWITCH2__
+#include <kaihen.h>
+#endif
 
 #include "config.h"
 #include "so_util.h"
@@ -52,12 +55,59 @@ void so_free_temp(so_module *mod) {
   mod->so_base = NULL;
 }
 
+#ifdef __SWITCH2__
+// kaiHEN's code mapping (libkaihen): a game may not map code itself, RO does
+// it with the game's process handle
+Result __nx_jit_map_code(void *rx_addr, void *src_addr, size_t size);
+Result __nx_jit_unmap_code(void *rx_addr, void *src_addr, size_t size);
+
+// the executable runs are mapped RX through RO, the others mirrored RW with
+// svcMapMemory, which maps only into the stack region (see so_load)
+static void so_map_runs(so_module *mod, const uint8_t *is_x_page, size_t num_pages) {
+  mod->num_runs = 0;
+  for (size_t pg = 0; pg < num_pages;) {
+    size_t end = pg;
+    while (end < num_pages && is_x_page[end] == is_x_page[pg])
+      end++;
+    if (mod->num_runs == SO_MAX_RUNS)
+      fatal_error("Error: %s has too many segments", mod->name);
+    void *dst = (void *)((uintptr_t)mod->load_virtbase + pg * 0x1000);
+    void *src = (void *)((uintptr_t)mod->load_base + pg * 0x1000);
+    const size_t size = (end - pg) * 0x1000;
+    const Result rc = is_x_page[pg] ? __nx_jit_map_code(dst, src, size) : svcMapMemory(dst, src, size);
+    if (R_FAILED(rc)) fatal_error("Error: could not map %u bytes of %s memory at %p:\n%08x", (u32)size, is_x_page[pg] ? "RX" : "RW", dst, rc);
+    mod->runs[mod->num_runs++] = (so_run){ (uint32_t)pg, (uint32_t)(end - pg), is_x_page[pg], 0 };
+    pg = end;
+  }
+}
+
+static void so_unmap_runs(so_module *mod, int code) {
+  for (int i = mod->num_runs - 1; i >= 0; i--) {
+    so_run *run = &mod->runs[i];
+    if (!run->num_pages || (run->code && !code))
+      continue;
+    void *dst = (void *)((uintptr_t)mod->load_virtbase + (uintptr_t)run->page * 0x1000);
+    void *src = (void *)((uintptr_t)mod->load_base + (uintptr_t)run->page * 0x1000);
+    const size_t size = (size_t)run->num_pages * 0x1000;
+    if (R_SUCCEEDED(run->code ? __nx_jit_unmap_code(dst, src, size) : svcUnmapMemory(dst, src, size)))
+      run->num_pages = 0;
+  }
+}
+
+void so_unmap_mirrors(void) {
+  for (so_module *m = so_list; m; m = m->next)
+    so_unmap_runs(m, 0);
+}
+#endif
+
 void so_finalize(so_module *mod) {
+#ifndef __SWITCH2__
   Result rc = 0;
 
   // map the entire thing as code memory
   rc = svcMapProcessCodeMemory(envGetOwnProcessHandle(), (u64)mod->load_virtbase, (u64)mod->load_base, mod->load_size);
   if (R_FAILED(rc)) fatal_error("Error: svcMapProcessCodeMemory failed:\n%08x", rc);
+#endif
 
   // the kernel never allows W -> X transitions on code memory, so the RX
   // segments must be set first, straight from the freshly-mapped state;
@@ -78,6 +128,9 @@ void so_finalize(so_module *mod) {
       is_x_page[pg] = 1;
   }
 
+#ifdef __SWITCH2__
+  so_map_runs(mod, is_x_page, num_pages);
+#else
   // pass 0 sets the executable runs to RX, pass 1 sets the rest to RW
   for (int want_x = 1; want_x >= 0; want_x--) {
     size_t pg = 0;
@@ -96,6 +149,7 @@ void so_finalize(so_module *mod) {
       pg = run_end;
     }
   }
+#endif
 
   free(is_x_page);
 
@@ -177,7 +231,16 @@ int so_load(so_module *mod, const char *filename, void *base, size_t max_size) {
 
   // reserve virtual memory space for the entire LOAD zone
   virtmemLock();
+#ifdef __SWITCH2__
+  mod->load_virtbase = virtmemFindStack(mod->load_size, 0x4000);
+  if (!mod->load_virtbase) {
+    virtmemUnlock();
+    res = -3;
+    goto err_free_so;
+  }
+#else
   mod->load_virtbase = virtmemFindCodeMemory(mod->load_size, 0x1000);
+#endif
   mod->load_memrv = virtmemAddReservation(mod->load_virtbase, mod->load_size);
   virtmemUnlock();
 
@@ -505,6 +568,9 @@ int so_unload(so_module *mod) {
     so_free_temp(mod);
   }
 
+#ifdef __SWITCH2__
+  so_unmap_runs(mod, 1);
+#else
   // remap everything as RW
   for (int i = 0; i < mod->phnum; i++) {
     const Elf64_Phdr *p = &mod->phdr[i];
@@ -516,6 +582,7 @@ int so_unload(so_module *mod) {
   }
   // unmap everything
   svcUnmapProcessCodeMemory(envGetOwnProcessHandle(), (u64)mod->load_virtbase, (u64)mod->load_base, mod->load_size);
+#endif
 
   // release virtual address range
   virtmemLock();
@@ -632,6 +699,31 @@ void so_patch_stack_canaries(so_module *mod) {
 // alias of the containing pages with svcMapProcessMemory, write through it,
 // unmap, and flush caches. Returns 0 on success. Used to hook/replace specific
 // il2cpp methods that gate boot (no source recompilation available).
+#ifdef __SWITCH2__
+// Switch 2: the text is code that RO mapped (see so_map_runs), and RO writes
+// through a view of the run it keeps.
+int so_patch_code(void *dst, const void *src, size_t len) {
+  for (so_module *mod = so_list; mod; mod = mod->next) {
+    for (int i = 0; i < mod->num_runs; i++) {
+      so_run *run = &mod->runs[i];
+      Jit code = { .size = (size_t)run->num_pages * 0x1000,
+                   .rx_addr = (uint8_t *)mod->load_virtbase + (size_t)run->page * 0x1000 };
+      const uintptr_t off = (uintptr_t)dst - (uintptr_t)code.rx_addr;
+      if (!run->code || (uintptr_t)dst < (uintptr_t)code.rx_addr || off + len > code.size)
+        continue;
+      KaihenJitAliasInfo info;
+      if (!run->alias && R_FAILED(kaihenMapJitAlias(&code, &info)))
+        return -2;
+      run->alias = 1;
+      if (R_FAILED(kaihenPublishJitAlias(&code, off, src, len)))
+        return -2;
+      armICacheInvalidate(dst, len);
+      return 0;
+    }
+  }
+  return -1;
+}
+#else
 int so_patch_code(void *dst, const void *src, size_t len) {
   uintptr_t start = (uintptr_t)dst & ~0xFFFull;
   size_t maplen = ((((uintptr_t)dst + len) - start) + 0xFFF) & ~0xFFFull;
@@ -655,3 +747,4 @@ int so_patch_code(void *dst, const void *src, size_t len) {
   
   return 0;
 }
+#endif

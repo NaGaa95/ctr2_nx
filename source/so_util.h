@@ -22,6 +22,19 @@ typedef struct {
   uintptr_t func;
 } DynLibFunction;
 
+#ifdef __SWITCH2__
+// a run of pages so_finalize mapped: code through kaiHEN's RO (RX), the rest
+// as an svcMapMemory mirror (RW)
+typedef struct {
+  uint32_t page;
+  uint32_t num_pages;
+  int code;
+  int alias;  // RO keeps a writable view of this code run (so_patch_code)
+} so_run;
+
+#define SO_MAX_RUNS (SO_MAX_SEGMENTS * 2 + 1)
+#endif
+
 typedef struct so_module {
   struct so_module *next;
   char name[64];
@@ -47,6 +60,11 @@ typedef struct so_module {
   int num_syms;
   char *shstrtab;
   char *dynstrtab;
+
+#ifdef __SWITCH2__
+  so_run runs[SO_MAX_RUNS];
+  int num_runs;
+#endif
 } so_module;
 
 void hook_arm64(uintptr_t addr, uintptr_t dst);
@@ -71,6 +89,10 @@ int so_dump_maps(char *buf, size_t cap);
 void so_finalize(so_module *mod);
 void so_patch_stack_canaries(so_module *mod);
 int so_unload(so_module *mod);
+#ifdef __SWITCH2__
+// unmaps every module's data mirror at exit; the homebrew loader releases the code
+void so_unmap_mirrors(void);
+#endif
 
 // dl_iterate_phdr() replacement operating on all loaded modules;
 // required by the libunwind embedded in libc++_shared.so

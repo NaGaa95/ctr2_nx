@@ -13,6 +13,10 @@
 #include <GLES3/gl3.h>
 #include "util.h"
 #include "config.h" /* config.portrait */
+#include "nx2_platform.h"
+#ifdef __SWITCH2__
+#include <EGL/egl.h>
+#endif
 
 #ifndef AWINDOW_FORMAT_RGBA_8888
 #define AWINDOW_FORMAT_RGBA_8888 1
@@ -28,9 +32,17 @@ typedef struct ALooper       ALooper;
 static u32 g_w = 1280, g_h = 720;
 
 void android_native_update_mode(void){
+#ifdef __SWITCH2__
+  /* the window is the mode's output size (1920x1080 handheld, the TV's docked) */
+  int w, h;
+  nx2ModeSize(&w, &h);
+  if (config.portrait) { g_w = (u32)h; g_h = (u32)w; }
+  else                 { g_w = (u32)w; g_h = (u32)h; }
+#else
   const int docked = appletGetOperationMode() == AppletOperationMode_Console;
   if (config.portrait) { g_w = docked ? 1080 : 720; g_h = docked ? 1920 : 1280; }
   else                 { g_w = docked ? 1920 : 1280; g_h = docked ? 1080 : 720; }
+#endif
   screen_width = (int)g_w;
   screen_height = (int)g_h;
 }
@@ -47,6 +59,16 @@ u32 android_native_height(void) { return g_h; }
  * the landscape panel (correct aspect, zero GPU cost). config.portrait picks the
  * direction: 1 = ROT_90 CW (default, right Joy-Con up), 2 = ROT_270 CCW (left up).
  * The touch remap in android_native_feed_hid switches on the same value. */
+#ifdef __SWITCH2__
+/* Switch 2: VI2 presents without the window's transform (a Switch BufferQueue
+ * setting), so the window stays landscape and the portrait game is rotated on the
+ * GPU in the same directions (see the swap wrapper below). */
+static void nx_window_set_geom(NWindow *w, u32 bw, u32 bh) {
+  if (config.portrait) { const u32 t = bw; bw = bh; bh = t; }
+  nwindowSetDimensions(w,bw,bh);
+  nwindowSetCrop(w,0,0,bw,bh);
+}
+#else
 static u32 nx_portrait_transform(void) {
   if (config.portrait == 0) return 0;
   return config.portrait == 2 ? (u32)NATIVE_WINDOW_TRANSFORM_ROT_270
@@ -58,6 +80,7 @@ static void nx_window_set_geom(NWindow *w, u32 bw, u32 bh) {
   const u32 transform=nx_portrait_transform();
   nwindowSetTransform(w,transform);
 }
+#endif
 
 ANativeWindow *android_native_window(void){
   NWindow *w = nwindowGetDefault();
@@ -351,3 +374,113 @@ void android_native_draw_cursor(void){
   if(e_sc)  glEnable(GL_SCISSOR_TEST);
   if(e_cu)  glEnable(GL_CULL_FACE);
 }
+
+#ifdef __SWITCH2__
+/* ==========================================================================
+ * Switch 2 portrait: the game draws into a portrait framebuffer that stands in
+ * for the window's framebuffer 0 (-Wl,--wrap=glBindFramebuffer), and each
+ * present draws it rotated onto the landscape window (-Wl,--wrap=eglSwapBuffers):
+ * clockwise for portrait 1 and counter-clockwise for 2, as the Switch's ROT_90
+ * and ROT_270, so the touch and cursor mappings above still hold.
+ * ========================================================================== */
+void __real_glBindFramebuffer(GLenum target, GLuint framebuffer);
+EGLBoolean __real_eglSwapBuffers(EGLDisplay display, EGLSurface surface);
+
+static struct { GLuint fbo, tex, depth, prog; GLint pos, uv, sampler; } g_rot;
+
+void __wrap_glBindFramebuffer(GLenum target, GLuint framebuffer){
+  __real_glBindFramebuffer(target, framebuffer ? framebuffer : g_rot.fbo);
+}
+
+void android_native_surface_ready(void){
+  if (!config.portrait || g_rot.fbo) return;
+  GLint depth_bits = 0, stencil_bits = 0;               /* as the window's EGL config */
+  glGetIntegerv(GL_DEPTH_BITS,&depth_bits); glGetIntegerv(GL_STENCIL_BITS,&stencil_bits);
+
+  glGenTextures(1,&g_rot.tex); glBindTexture(GL_TEXTURE_2D,g_rot.tex);
+  glTexImage2D(GL_TEXTURE_2D,0,GL_RGBA,(GLsizei)g_w,(GLsizei)g_h,0,GL_RGBA,GL_UNSIGNED_BYTE,NULL);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+  glBindTexture(GL_TEXTURE_2D,0);
+  glGenFramebuffers(1,&g_rot.fbo); __real_glBindFramebuffer(GL_FRAMEBUFFER,g_rot.fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER,GL_COLOR_ATTACHMENT0,GL_TEXTURE_2D,g_rot.tex,0);
+  if (depth_bits > 0 || stencil_bits > 0){
+    glGenRenderbuffers(1,&g_rot.depth); glBindRenderbuffer(GL_RENDERBUFFER,g_rot.depth);
+    glRenderbufferStorage(GL_RENDERBUFFER,GL_DEPTH24_STENCIL8,(GLsizei)g_w,(GLsizei)g_h);
+    glBindRenderbuffer(GL_RENDERBUFFER,0);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_RENDERBUFFER,g_rot.depth);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER,GL_STENCIL_ATTACHMENT,GL_RENDERBUFFER,g_rot.depth);
+  }
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE){
+    __real_glBindFramebuffer(GL_FRAMEBUFFER,0);
+    glDeleteFramebuffers(1,&g_rot.fbo); g_rot.fbo = 0;
+    return;
+  }
+  glViewport(0,0,(GLsizei)g_w,(GLsizei)g_h);
+
+  g_rot.prog = cur_link(
+    "attribute vec2 aPos; attribute vec2 aUV; varying vec2 vUV;"
+    "void main(){ vUV=aUV; gl_Position=vec4(aPos,0.0,1.0); }",
+    "precision mediump float; uniform sampler2D uTex; varying vec2 vUV;"
+    "void main(){ gl_FragColor=texture2D(uTex,vUV); }");
+  if (g_rot.prog){ g_rot.pos=glGetAttribLocation(g_rot.prog,"aPos"); g_rot.uv=glGetAttribLocation(g_rot.prog,"aUV"); g_rot.sampler=glGetUniformLocation(g_rot.prog,"uTex"); }
+}
+
+static void rot_present(void){
+  /* corners: bottom-left, bottom-right, top-left, top-right of the window */
+  static const GLfloat pos[8]    = { -1,-1, 1,-1, -1,1, 1,1 };
+  static const GLfloat uv_cw[8]  = { 1,0, 1,1, 0,0, 0,1 };
+  static const GLfloat uv_ccw[8] = { 0,1, 0,0, 1,1, 1,0 };
+
+  GLint pprog,pbuf,pvao,ptex,pact,pvp[4]; GLboolean pmask[4];
+  GLboolean e_bl=glIsEnabled(GL_BLEND), e_dp=glIsEnabled(GL_DEPTH_TEST), e_sc=glIsEnabled(GL_SCISSOR_TEST),
+            e_cu=glIsEnabled(GL_CULL_FACE), e_st=glIsEnabled(GL_STENCIL_TEST);
+  glGetIntegerv(GL_CURRENT_PROGRAM,&pprog); glGetIntegerv(GL_ARRAY_BUFFER_BINDING,&pbuf);
+  glGetIntegerv(GL_VERTEX_ARRAY_BINDING,&pvao); glGetIntegerv(GL_ACTIVE_TEXTURE,&pact);
+  glActiveTexture(GL_TEXTURE0); glGetIntegerv(GL_TEXTURE_BINDING_2D,&ptex);
+  glGetIntegerv(GL_VIEWPORT,pvp); glGetBooleanv(GL_COLOR_WRITEMASK,pmask);
+
+  __real_glBindFramebuffer(GL_FRAMEBUFFER,0);
+  glBindVertexArray(0);
+  glViewport(0,0,(GLsizei)g_h,(GLsizei)g_w);            /* the landscape window */
+  glDisable(GL_BLEND); glDisable(GL_DEPTH_TEST); glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_CULL_FACE); glDisable(GL_STENCIL_TEST); glColorMask(1,1,1,1);
+  glBindBuffer(GL_ARRAY_BUFFER,0); glUseProgram(g_rot.prog);
+  glBindTexture(GL_TEXTURE_2D,g_rot.tex); glUniform1i(g_rot.sampler,0);
+  glEnableVertexAttribArray(g_rot.pos); glEnableVertexAttribArray(g_rot.uv);
+  glVertexAttribPointer(g_rot.pos,2,GL_FLOAT,GL_FALSE,0,pos);
+  glVertexAttribPointer(g_rot.uv,2,GL_FLOAT,GL_FALSE,0,config.portrait == 2 ? uv_ccw : uv_cw);
+  glDrawArrays(GL_TRIANGLE_STRIP,0,4);
+  glDisableVertexAttribArray(g_rot.pos); glDisableVertexAttribArray(g_rot.uv);
+
+  glBindTexture(GL_TEXTURE_2D,(GLuint)ptex); glActiveTexture((GLenum)pact);
+  glBindBuffer(GL_ARRAY_BUFFER,(GLuint)pbuf); glBindVertexArray((GLuint)pvao);
+  glUseProgram((GLuint)pprog); glViewport(pvp[0],pvp[1],pvp[2],pvp[3]);
+  glColorMask(pmask[0],pmask[1],pmask[2],pmask[3]);
+  if(e_bl) glEnable(GL_BLEND);
+  if(e_dp) glEnable(GL_DEPTH_TEST);
+  if(e_sc) glEnable(GL_SCISSOR_TEST);
+  if(e_cu) glEnable(GL_CULL_FACE);
+  if(e_st) glEnable(GL_STENCIL_TEST);
+}
+
+EGLBoolean __wrap_eglSwapBuffers(EGLDisplay display, EGLSurface surface){
+  if (!g_rot.fbo || !g_rot.prog) return __real_eglSwapBuffers(display,surface);
+  GLint bound = 0;
+  glGetIntegerv(GL_FRAMEBUFFER_BINDING,&bound);
+  rot_present();
+  const EGLBoolean r = __real_eglSwapBuffers(display,surface);
+  __real_glBindFramebuffer(GL_FRAMEBUFFER,bound ? (GLuint)bound : g_rot.fbo);
+  return r;
+}
+
+/* the engine also looks both up with eglGetProcAddress (-Wl,--wrap=eglGetProcAddress) */
+__eglMustCastToProperFunctionPointerType __real_eglGetProcAddress(const char *name);
+__eglMustCastToProperFunctionPointerType __wrap_eglGetProcAddress(const char *name){
+  if (name && !strcmp(name,"glBindFramebuffer"))
+    return (__eglMustCastToProperFunctionPointerType)__wrap_glBindFramebuffer;
+  if (name && !strcmp(name,"eglSwapBuffers"))
+    return (__eglMustCastToProperFunctionPointerType)__wrap_eglSwapBuffers;
+  return __real_eglGetProcAddress(name);
+}
+#endif

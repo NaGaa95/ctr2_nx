@@ -10,6 +10,8 @@ export HOME=".build-home"
 export TMPDIR=".tmp"
 export TMP="$TMPDIR"
 export TEMP="$TMPDIR"
-if [ "$1" = "clean" ]; then make clean; shift; fi
-mkdir -p .build-home .tmp build/.tmp build/.build-home
+build=build
+case " $* " in *" SWITCH2=1 "*) build=build_switch2 ;; esac
+if [ "$1" = "clean" ]; then shift; make clean "$@"; fi
+mkdir -p .build-home .tmp "$build/.tmp" "$build/.build-home"
 make "$@"

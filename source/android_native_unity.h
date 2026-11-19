@@ -16,6 +16,10 @@ uint32_t android_native_width(void);
 uint32_t android_native_height(void);
 void  android_native_feed_hid(uint8_t (*inject)(void*,void*,void*,int),
                               void *env, void *thiz);
+#ifdef __SWITCH2__
+/* once the EGL context is current: the portrait framebuffer (see the .c) */
+void  android_native_surface_ready(void);
+#endif
 
 /* NDK functions libunity imports (register these in imports.c) */
 void     ANativeWindow_acquire(ANativeWindow *);

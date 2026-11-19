@@ -36,6 +36,7 @@
 #include "imports.h"   /* dynlib_find_export (dlsym shim lookup) */
 #include "so_util.h"
 #include "libc_shim.h"
+#include "nx2_platform.h"
 #include "android_native_unity.h"
 #include "asset_pack.h"
 #include "bsd_bridge.h"
@@ -293,7 +294,11 @@ long sysconf_fake(int name) {
     case BIONIC_SC_PAGESIZE:
     case BIONIC_SC_PAGE_SIZE: return 0x1000;
     case BIONIC_SC_NPROCESSORS_CONF:
+#ifdef __SWITCH2__
+    case BIONIC_SC_NPROCESSORS_ONLN: return nx2CoreCount();
+#else
     case BIONIC_SC_NPROCESSORS_ONLN: return 3;
+#endif
     // Report 512 MB (matches synthetic /proc/meminfo MemTotal) to make Unity's
     // DynamicHeap reserve fewer 256MB regions; real backing (arena/OC) holds more.
     case BIONIC_SC_PHYS_PAGES: return (512ll * 1024 * 1024) / 0x1000;
@@ -1801,15 +1806,28 @@ static const char *synthetic_proc(const char *path) {
            "SwapTotal:            0 kB\n"
            "SwapFree:             0 kB\n";
   if (!strcmp(path, "/proc/cpuinfo"))
+#ifdef __SWITCH2__
+    // the Switch 2's six Cortex-A78C cores
+    return "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\n"
+           "processor\t: 3\nprocessor\t: 4\nprocessor\t: 5\n"
+           "Features\t: fp asimd aes pmull sha1 sha2 crc32\n"
+           "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\n"
+           "CPU part\t: 0xd4b\nCPU revision\t: 1\n";
+#else
     return "processor\t: 0\nprocessor\t: 1\nprocessor\t: 2\n"
            "Features\t: fp asimd aes pmull sha1 sha2 crc32\n"
            "CPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x1\n"
            "CPU part\t: 0xd07\nCPU revision\t: 1\n";
+#endif
   if (strstr(path, "cpu_capacity")) return "1024\n";
   if (strstr(path, "cpuinfo_max_freq") || strstr(path, "scaling_max_freq")) return "1785000\n";
   if (strstr(path, "cpuinfo_min_freq") || strstr(path, "scaling_min_freq")) return "1020000\n";
   if (strstr(path, "/cpu/possible") || strstr(path, "/cpu/present") || strstr(path, "/cpu/online"))
+#ifdef __SWITCH2__
+    return "0-5\n";
+#else
     return "0-2\n";
+#endif
   if (!strncmp(path, "/proc/", 6) || !strncmp(path, "/sys/", 5)) return ""; // empty for the rest
   return NULL;
 }

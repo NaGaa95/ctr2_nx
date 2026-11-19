@@ -21,6 +21,7 @@
 #include "imports.h"
 #include "jni_fake.h"
 #include "libc_shim.h"
+#include "nx2_platform.h"
 #include "so_util.h"
 #include "util.h"
 #include "unity_jni.h"
@@ -53,10 +54,14 @@ void __libnx_initheap(void){
 }
 
 static void check_syscalls(void){
+#ifdef __SWITCH2__
+  if(!nx2CanMapCode())fatal_error("Code mapping is unavailable.\nStart kaiHEN's Homebrew Menu by holding R while launching a game.");
+#else
   if(!envIsSyscallHinted(0x77))fatal_error("svcMapProcessCodeMemory is unavailable.");
   if(!envIsSyscallHinted(0x78))fatal_error("svcUnmapProcessCodeMemory is unavailable.");
   if(!envIsSyscallHinted(0x73))fatal_error("svcSetProcessMemoryPermission is unavailable.");
   if(envGetOwnProcessHandle()==INVALID_HANDLE)fatal_error("The launcher did not provide an own-process handle. Start the NRO through title takeover.");
+#endif
 }
 
 static int has_suffix(const char *text,const char *suffix){
@@ -303,6 +308,9 @@ static void gfx_init(Gfx *g){
     fatal_error("eglMakeCurrent failed (0x%x).",error);
   }
   eglSwapInterval(g->d,1);
+#ifdef __SWITCH2__
+  android_native_surface_ready();
+#endif
 }
 static void gfx_shutdown(Gfx *g){if(g->d&&g->d!=EGL_NO_DISPLAY){eglMakeCurrent(g->d,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);if(g->c&&g->c!=EGL_NO_CONTEXT)eglDestroyContext(g->d,g->c);if(g->s&&g->s!=EGL_NO_SURFACE)eglDestroySurface(g->d,g->s);eglTerminate(g->d);}}
 

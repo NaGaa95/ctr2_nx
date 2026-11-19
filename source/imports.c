@@ -796,8 +796,15 @@ static void gl_ShaderSource_host(GLuint sh, GLsizei count, const GLchar *const *
 static EGLBoolean egl_QuerySurface_host(EGLDisplay d, EGLSurface s, EGLint attr, EGLint *val) {
   EGLBoolean r = eglQuerySurface(d, s, attr, val);
   if (val) {
+#ifdef __SWITCH2__
+    // the game's size: in portrait it draws into a portrait framebuffer that is
+    // rotated onto the landscape window (android_native_unity.c)
+    if (attr == 0x3057 /*EGL_WIDTH*/)  { *val = screen_width;  r = EGL_TRUE; }
+    if (attr == 0x3056 /*EGL_HEIGHT*/) { *val = screen_height; r = EGL_TRUE; }
+#else
     if (attr == 0x3057 /*EGL_WIDTH*/  && *val <= 0) { *val = screen_width;  r = EGL_TRUE; }
     if (attr == 0x3056 /*EGL_HEIGHT*/ && *val <= 0) { *val = screen_height; r = EGL_TRUE; }
+#endif
   }
   return r;
 }
