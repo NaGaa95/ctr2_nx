@@ -71,7 +71,7 @@ From an MSYS2 environment with devkitPro mounted at `/opt/devkitpro`:
 The resulting release build is `ctr2_nx.nro`.
 
 For the Switch 2 (`ctr2_nx2.nro`), build with `./build.sh clean SWITCH2=1 -j4`. It needs the ounce-devkit's libounce
-and libkaihen, and the Switch 2 Mesa SDK (`mesa-26.2.7-switch2-horizon-sdk`) in
+and libkaihen, and the Switch 2 Mesa SDK (`mesa-26.3.1-switch2-horizon-sdk`) in
 `portlibs/switch2` or given with `SWITCH2_MESA=<path>`.
 
 ### Credits
